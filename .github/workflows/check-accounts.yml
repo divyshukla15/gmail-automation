@@ -1,0 +1,23 @@
+name: check-accounts
+on: workflow_dispatch
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python check_accounts.py
+        env:
+          TEST_RECIPIENT: ${{ secrets.TEST_RECIPIENT }}
+          GMAIL_1_ADDR: ${{ secrets.GMAIL_1_ADDR }}
+          GMAIL_1_PASS: ${{ secrets.GMAIL_1_PASS }}
+          GMAIL_2_ADDR: ${{ secrets.GMAIL_2_ADDR }}
+          GMAIL_2_PASS: ${{ secrets.GMAIL_2_PASS }}
+          GMAIL_3_ADDR: ${{ secrets.GMAIL_3_ADDR }}
+          GMAIL_3_PASS: ${{ secrets.GMAIL_3_PASS }}
+          GMAIL_4_ADDR: ${{ secrets.GMAIL_4_ADDR }}
+          GMAIL_4_PASS: ${{ secrets.GMAIL_4_PASS }}
+          GMAIL_5_ADDR: ${{ secrets.GMAIL_5_ADDR }}
+          GMAIL_5_PASS: ${{ secrets.GMAIL_5_PASS }}
