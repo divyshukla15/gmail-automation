@@ -3,3 +3,7 @@
 data/
 *.csv
 *.xlsx
+*.db
+*.ipynb
+__pycache__/
+verify_login.py
