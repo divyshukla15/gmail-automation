@@ -1,188 +1,82 @@
-"""Daily batcher.
+"""Build the contacts table (one row per email) from the units table.
 
-Run from the repo folder with the virtual environment active:
-    python batcher.py                                         list the projects
-    python batcher.py --projects "KROWNS" --accounts 5        dry run (writes nothing)
-    python batcher.py --projects "KROWNS" --accounts 5 --commit   reserve today's batch
-    python batcher.py --release-today                         undo today's reservation
-
---commit still sends no email: it only stamps each picked person with an account and
-today's date, and records the batch. One batch per date is allowed.
+Safe to run again and again: it refreshes the grouped details of each contact
+but never touches status, call outcome, notes or any other tracking column.
+Run from the repo folder with the virtual environment active.
 """
-import argparse
-from datetime import datetime, timedelta, timezone
+from db import DB_LABEL, connect
 
-from db import DB_PATH, get_conn
+# Only rows marked for mailing and with a real email become contacts.
+ELIGIBLE = "required_for_mail = 1 AND email IS NOT NULL AND btrim(email) <> ''"
 
-IST = timezone(timedelta(hours=5, minutes=30))  # India has no daylight saving
-
-
-def today_ist() -> str:
-    return datetime.now(IST).date().isoformat()
-
-
-# Queued people, not reserved for today, with a flat in the chosen projects.
-# A person's place in the queue is the first Excel row of their flat there.
-WHERE = """
-FROM contacts AS c
-JOIN units AS u ON lower(trim(u.email)) = c.email
-WHERE c.status = 'queued'
-  AND (c.batch_date IS NULL OR c.batch_date < ?)
-  AND u.required_for_mail = 1
-  AND u.project IN ({marks})
+FILL = f"""
+WITH eligible AS (
+    SELECT lower(btrim(email)) AS email, customer_name, phone_numbers,
+           project, unit_number, file_order
+    FROM units
+    WHERE {ELIGIBLE}
+), per_project AS (
+    SELECT email, project, MIN(file_order) AS first_row
+    FROM eligible GROUP BY email, project
+), project_list AS (
+    SELECT email, string_agg(project, ',' ORDER BY first_row) AS projects
+    FROM per_project GROUP BY email
+), grouped AS (
+    SELECT email,
+           MIN(customer_name) AS customer_name,
+           string_agg(DISTINCT phone_numbers, ',' ORDER BY phone_numbers) AS phone_numbers,
+           string_agg(unit_number, ',' ORDER BY file_order) AS unit_numbers,
+           COUNT(*) AS unit_count
+    FROM eligible GROUP BY email
+)
+INSERT INTO contacts (email, customer_name, phone_numbers, projects, unit_numbers, unit_count)
+SELECT g.email, g.customer_name, g.phone_numbers, p.projects, g.unit_numbers, g.unit_count
+FROM grouped AS g JOIN project_list AS p USING (email)
+ON CONFLICT (email) DO UPDATE SET
+    customer_name = EXCLUDED.customer_name,
+    phone_numbers = EXCLUDED.phone_numbers,
+    projects      = EXCLUDED.projects,
+    unit_numbers  = EXCLUDED.unit_numbers,
+    unit_count    = EXCLUDED.unit_count,
+    updated_at    = now();
 """
-PICK_SQL = ("SELECT c.email, c.customer_name, c.projects, MIN(u.rowid) AS file_order "
-            + WHERE + "GROUP BY c.email ORDER BY file_order LIMIT ?")
-COUNT_SQL = "SELECT COUNT(DISTINCT c.email) " + WHERE
-
-BATCH_SCHEMA = """
-CREATE TABLE IF NOT EXISTS batches (
-    batch_date TEXT PRIMARY KEY,
-    created_at TEXT,
-    projects   TEXT,
-    accounts   TEXT,
-    cap        INTEGER,
-    picked     INTEGER
-);
-"""
-
-
-def table_exists(con, name: str) -> bool:
-    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                       (name,)).fetchone() is not None
-
-
-def todays_batch(con, day: str):
-    if not table_exists(con, "batches"):
-        return None
-    return con.execute("SELECT picked, projects, accounts FROM batches WHERE batch_date = ?",
-                       (day,)).fetchone()
-
-
-def project_counts(con, day: str) -> list:
-    return con.execute("""
-        SELECT u.project, COUNT(DISTINCT c.email)
-        FROM units AS u JOIN contacts AS c ON lower(trim(u.email)) = c.email
-        WHERE c.status = 'queued' AND (c.batch_date IS NULL OR c.batch_date < ?)
-          AND u.required_for_mail = 1
-        GROUP BY u.project ORDER BY MIN(u.rowid)""", (day,)).fetchall()
-
-
-def show_projects(rows: list) -> None:
-    print("Projects with queued contacts:")
-    for name, n in rows:
-        print(f"  {name}: {n}")
-
-
-def commit(con, rows: list, projects: list, accts: list, cap: int, day: str) -> None:
-    assign = [(n, day, r[0]) for i, n in enumerate(accts)
-              for r in rows[i * cap:(i + 1) * cap]]
-    con.execute(BATCH_SCHEMA)
-    with con:  # one transaction: all or nothing
-        con.execute("INSERT INTO batches VALUES (?,?,?,?,?,?)",
-                    (day, datetime.now(IST).isoformat(timespec="seconds"),
-                     "; ".join(projects), ",".join(map(str, accts)), cap, len(assign)))
-        cur = con.executemany(
-            "UPDATE contacts SET account_used = ?, batch_date = ?, updated_at = CURRENT_TIMESTAMP "
-            "WHERE email = ? AND status = 'queued'", assign)
-        if cur.rowcount != len(assign):
-            raise RuntimeError("Some picked contacts changed while reserving. Nothing was saved.")
-
-
-def release_today(con, day: str) -> None:
-    if not todays_batch(con, day):
-        print("There is no batch for today, nothing to release.")
-        return
-    started = con.execute("SELECT COUNT(*) FROM contacts WHERE batch_date = ? AND status != 'queued'",
-                          (day,)).fetchone()[0]
-    if started:
-        raise SystemExit(f"{started} people from today's batch already have a result "
-                         "(sent, failed and so on). Not releasing.")
-    with con:
-        n = con.execute("UPDATE contacts SET account_used = NULL, batch_date = NULL, "
-                        "updated_at = CURRENT_TIMESTAMP WHERE batch_date = ? AND status = 'queued'",
-                        (day,)).rowcount
-        con.execute("DELETE FROM batches WHERE batch_date = ?", (day,))
-    print(f"Released {n} people and removed today's batch record.")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Show or reserve today's batch. Sends nothing.")
-    ap.add_argument("--projects", nargs="+", help="project name(s), in quotes if they have spaces")
-    ap.add_argument("--accounts", type=int, default=1, help="use accounts 1 to N")
-    ap.add_argument("--only", nargs="+", type=int, help="use exactly these account numbers")
-    ap.add_argument("--cap", type=int, default=40, help="emails per account today")
-    ap.add_argument("--commit", action="store_true", help="reserve the batch in the database")
-    ap.add_argument("--release-today", action="store_true", help="undo today's reservation")
-    args = ap.parse_args()
+    print(f"Database: {DB_LABEL}")
+    with connect() as conn, conn.cursor() as cur:
 
-    accts = args.only or list(range(1, args.accounts + 1))
-    if not accts or args.cap < 1 or any(a < 1 for a in accts):
-        raise SystemExit("Account numbers and --cap must be 1 or more.")
+        def one(sql: str) -> int:
+            cur.execute(sql)
+            return cur.fetchone()[0]
 
-    con = get_conn()
-    day = today_ist()
-    print(f"Database: {DB_PATH}")
-    print(f"Today (India): {day}")
+        if not one("SELECT to_regclass('public.units') IS NOT NULL") or one("SELECT COUNT(*) FROM units") == 0:
+            raise SystemExit("The units table is empty. Run load_db.py first, then run this again.")
+        if one("SELECT COUNT(*) FROM units WHERE required_for_mail = 1") == 0:
+            raise SystemExit("No units are marked for mailing (Required For Mail = YES).")
+        commas = one("SELECT COUNT(*) FROM units WHERE project LIKE '%,%'")
+        if commas:
+            raise SystemExit(f"{commas} units have a comma in the project name. "
+                             "Rename those projects first, because project lists are comma-separated.")
 
-    if args.release_today:
-        release_today(con, day)
-        return
+        cur.execute(FILL)
 
-    existing = todays_batch(con, day)
-    if existing:
-        print(f"\nToday's batch already exists: {existing[0]} people reserved "
-              f"(projects: {existing[1]}; accounts: {existing[2]}).")
-        print("Only one batch is allowed per day.")
-        return
+        units = one("SELECT COUNT(*) FROM units")
+        wanted = one("SELECT COUNT(*) FROM units WHERE required_for_mail = 1")
+        no_email = one("SELECT COUNT(*) FROM units WHERE required_for_mail = 1 "
+                       "AND (email IS NULL OR btrim(email) = '')")
+        unique = one(f"SELECT COUNT(DISTINCT lower(btrim(email))) FROM units WHERE {ELIGIBLE}")
+        contacts = one("SELECT COUNT(*) FROM contacts")
+        multi = one("SELECT COUNT(*) FROM contacts WHERE unit_count > 1")
 
-    available = project_counts(con, day)
-    if not args.projects:
-        show_projects(available)
-        return
-    unknown = [p for p in args.projects if p not in [name for name, _ in available]]
-    if unknown:
-        print(f"Unknown project name(s): {unknown}")
-        show_projects(available)
-        return
-
-    marks = ",".join("?" * len(args.projects))
-    wanted = len(accts) * args.cap
-    rows = con.execute(PICK_SQL.format(marks=marks), [day, *args.projects, wanted]).fetchall()
-    queued = con.execute(COUNT_SQL.format(marks=marks), [day, *args.projects]).fetchone()[0]
-
-    print(f"\nProjects: {', '.join(args.projects)}")
-    print(f"Accounts: {len(accts)} x {args.cap} = {wanted} emails wanted")
-    print(f"Queued contacts in these projects: {queued}")
-    print(f"Picked for today: {len(rows)}\n")
-
-    for i, n in enumerate(accts):
-        block = rows[i * args.cap:(i + 1) * args.cap]
-        print(f"Account {n}: {len(block)} contacts")
-        for email, name, projects, _ in block[:3]:
-            print(f"    {name} | {email} | {projects}")
-        if len(block) > 3:
-            print(f"    ... and {len(block) - 3} more")
-
-    print("\nChecks")
-    print("  No person picked twice:       ",
-          "OK" if len({r[0] for r in rows}) == len(rows) else "FAIL")
-    print("  Count is as expected:         ",
-          "OK" if len(rows) == min(wanted, queued) else "FAIL")
-    if len(rows) < wanted:
-        print(f"  Note: only {queued} queued contacts are left, so today's batch is smaller.")
-
-    if not args.commit:
-        print("\nDry run only: nothing was written to the database and no email was sent.")
-        return
-    if not rows:
-        raise SystemExit("Nobody to reserve.")
-    if input(f"\nReserve these {len(rows)} people for today? Type YES to confirm: ").strip() != "YES":
-        print("Cancelled. Nothing was written.")
-        return
-    commit(con, rows, args.projects, accts, args.cap, day)
-    print(f"Reserved {len(rows)} people for {day}. No email was sent.")
-    con.close()
+    print(f"Units in database:               {units}")
+    print(f"Units marked for mailing:        {wanted}")
+    print(f"  of those, with no email:       {no_email}")
+    print(f"Unique emails among the rest:    {unique}")
+    print(f"Rows in contacts table:          {contacts}")
+    print(f"Contacts that own several units: {multi}")
+    print("OK: contacts matches unique emails." if contacts == unique
+          else "CHECK: contacts and unique emails differ, send me these numbers.")
 
 
 if __name__ == "__main__":
