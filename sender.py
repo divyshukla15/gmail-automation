@@ -1,4 +1,4 @@
-"""Sender, dry-run only: shows the emails that WOULD go out for today's reserved batch.
+"""Sender, dry-run only (Neon / Postgres): shows the emails that WOULD go out today.
 
 Run from the repo folder with the virtual environment active:
     python sender.py            show 3 full sample emails and a summary
@@ -10,7 +10,7 @@ first time it runs, so that the app and the sender share one saved version.
 import argparse
 from datetime import datetime, timedelta, timezone
 
-from db import DB_PATH, get_conn
+from db import DB_LABEL, connect
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -27,24 +27,23 @@ DEFAULTS = {
 FALLBACK_NAME = "there"
 
 
-def ensure_settings(con) -> None:
-    with con:
-        con.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
-        con.executemany("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
-                        list(DEFAULTS.items()))
+def ensure_settings(cur) -> None:
+    for key, value in DEFAULTS.items():
+        cur.execute("INSERT INTO settings (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING",
+                    (key, value))
 
 
-def get_template(con) -> dict:
-    rows = dict(con.execute("SELECT key, value FROM settings WHERE key LIKE 'email_%'").fetchall())
+def get_template(cur) -> dict:
+    cur.execute("SELECT key, value FROM settings WHERE key LIKE 'email\\_%%'")
+    rows = dict(cur.fetchall())
     return {k: rows.get(k, v) for k, v in DEFAULTS.items()}
 
 
-def save_template(con, subject: str, body: str, opt_out: str) -> None:
+def save_template(cur, subject: str, body: str, opt_out: str) -> None:
     """For the app's Email page, used in a later step."""
-    with con:
-        con.executemany("INSERT INTO settings (key, value) VALUES (?, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        [("email_subject", subject), ("email_body", body), ("email_opt_out", opt_out)])
+    for key, value in (("email_subject", subject), ("email_body", body), ("email_opt_out", opt_out)):
+        cur.execute("INSERT INTO settings (key, value) VALUES (%s, %s) "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", (key, value))
 
 
 def title_name(raw) -> str:
@@ -76,30 +75,30 @@ def main() -> None:
     ap.add_argument("--show", type=int, default=3, help="how many full emails to print")
     args = ap.parse_args()
 
-    con = get_conn()
-    day = datetime.now(IST).date().isoformat()
-    print(f"Database: {DB_PATH}")
-    print(f"Today (India): {day}")
+    day = datetime.now(IST).date()
+    print(f"Database: {DB_LABEL}")
+    print(f"Today (India): {day.isoformat()}")
 
-    ensure_settings(con)
-    tpl = get_template(con)
-    print("\nEmail text in use")
-    print(f"  Subject: {tpl['email_subject']}")
-    if not tpl["email_opt_out"].strip():
-        print("  REMINDER: no opt-out line is set.")
+    with connect() as conn, conn.cursor() as cur:
+        ensure_settings(cur)
+        tpl = get_template(cur)
+        print("\nEmail text in use")
+        print(f"  Subject: {tpl['email_subject']}")
+        if not tpl["email_opt_out"].strip():
+            print("  REMINDER: no opt-out line is set.")
 
-    has_batches = con.execute("SELECT 1 FROM sqlite_master WHERE name = 'batches'").fetchone()
-    batch = has_batches and con.execute(
-        "SELECT picked, projects, accounts FROM batches WHERE batch_date = ?", (day,)).fetchone()
-    if not batch:
-        print("\nNo batch is reserved for today. Run batcher.py with --commit first.")
-        return
+        cur.execute("SELECT picked, projects, accounts FROM batches WHERE batch_date = %s", (day,))
+        batch = cur.fetchone()
+        if not batch:
+            print("\nNo batch is reserved for today. Run batcher.py with --commit first.")
+            return
 
-    rows = con.execute("""
-        SELECT c.email, c.customer_name, c.projects, c.account_used, MIN(u.rowid) AS file_order
-        FROM contacts AS c JOIN units AS u ON lower(trim(u.email)) = c.email
-        WHERE c.batch_date = ? AND c.status = 'queued' AND u.required_for_mail = 1
-        GROUP BY c.email ORDER BY c.account_used, file_order""", (day,)).fetchall()
+        cur.execute("""
+            SELECT c.email, c.customer_name, c.projects, c.account_used, MIN(u.file_order) AS first_row
+            FROM contacts AS c JOIN units AS u ON lower(btrim(u.email)) = c.email
+            WHERE c.batch_date = %s AND c.status = 'queued' AND u.required_for_mail = 1
+            GROUP BY c.email ORDER BY c.account_used, first_row""", (day,))
+        rows = cur.fetchall()
 
     print(f"\nToday's batch: {batch[0]} reserved (projects: {batch[1]}; accounts: {batch[2]})")
     print(f"Ready to send: {len(rows)}")
