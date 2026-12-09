@@ -1,0 +1,96 @@
+name: send
+
+# Start it by hand: GitHub, Actions tab, "send", Run workflow.
+# With "Tick to really send" left unticked it only checks logins and shows the plan.
+on:
+  workflow_dispatch:
+    inputs:
+      projects:
+        description: "Project name(s), separated by ; (example: KROWNS;KALYPSO)"
+        required: true
+      accounts:
+        description: "Account numbers to try, separated by spaces (example: 1 2 3)"
+        default: "1"
+      cap:
+        description: "Emails per account today"
+        default: "3"
+      min_pause:
+        description: "Shortest pause between emails, seconds"
+        default: "30"
+      max_pause:
+        description: "Longest pause between emails, seconds"
+        default: "90"
+      send_for_real:
+        description: "Tick to really send. Unticked = safe check only, no email"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: send
+  cancel-in-progress: false
+
+env:
+  DB_TARGET: prod
+  DATABASE_URL_PROD: ${{ secrets.DATABASE_URL_PROD }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      accounts_json: ${{ steps.logins.outputs.working_json }}
+    env:
+      GMAIL_1_ADDR: ${{ secrets.GMAIL_1_ADDR }}
+      GMAIL_1_PASS: ${{ secrets.GMAIL_1_PASS }}
+      GMAIL_2_ADDR: ${{ secrets.GMAIL_2_ADDR }}
+      GMAIL_2_PASS: ${{ secrets.GMAIL_2_PASS }}
+      GMAIL_3_ADDR: ${{ secrets.GMAIL_3_ADDR }}
+      GMAIL_3_PASS: ${{ secrets.GMAIL_3_PASS }}
+      GMAIL_4_ADDR: ${{ secrets.GMAIL_4_ADDR }}
+      GMAIL_4_PASS: ${{ secrets.GMAIL_4_PASS }}
+      GMAIL_5_ADDR: ${{ secrets.GMAIL_5_ADDR }}
+      GMAIL_5_PASS: ${{ secrets.GMAIL_5_PASS }}
+      PROJECTS: ${{ inputs.projects }}
+      ACCOUNTS: ${{ inputs.accounts }}
+      CAP: ${{ inputs.cap }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Test the Gmail logins (sends nothing)
+        id: logins
+        run: python sender.py --check-logins $ACCOUNTS
+      - name: Plan today's batch
+        env:
+          WORKING: ${{ steps.logins.outputs.working_list }}
+        run: python batcher.py --projects "$PROJECTS" --only $WORKING --cap "$CAP" ${{ inputs.send_for_real && '--commit --yes' || '' }}
+
+  send:
+    needs: prepare
+    if: ${{ inputs.send_for_real }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        account: ${{ fromJson(needs.prepare.outputs.accounts_json) }}
+    env:
+      GMAIL_ADDR: ${{ secrets[format('GMAIL_{0}_ADDR', matrix.account)] }}
+      GMAIL_PASS: ${{ secrets[format('GMAIL_{0}_PASS', matrix.account)] }}
+      MIN_PAUSE: ${{ inputs.min_pause }}
+      MAX_PAUSE: ${{ inputs.max_pause }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Send for this account
+        run: python sender.py --send --account ${{ matrix.account }} --yes --min-pause "$MIN_PAUSE" --max-pause "$MAX_PAUSE"

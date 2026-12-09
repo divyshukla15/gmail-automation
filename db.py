@@ -14,12 +14,28 @@ from psycopg2.extras import execute_values
 
 load_dotenv()
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+# Which database: dev (default) or prod. Choose per command, for example in PowerShell:
+#   $env:DB_TARGET = "prod"; python db.py
+TARGET = os.getenv("DB_TARGET", "dev").strip().lower()
+if TARGET not in ("dev", "prod"):
+    raise SystemExit("DB_TARGET must be dev or prod.")
+_VAR = "DATABASE_URL_PROD" if TARGET == "prod" else "DATABASE_URL"
+DATABASE_URL = os.getenv(_VAR)
 if not DATABASE_URL:
-    raise SystemExit("DATABASE_URL is missing. Add it to your .env file.")
+    raise SystemExit(f"{_VAR} is missing. Add it to your .env file.")
 
-# Safe to print: the host only, never the password. It tells you which Neon branch you are on.
-DB_LABEL = urlparse(DATABASE_URL).hostname
+
+def _core_host(url):
+    return (urlparse(url).hostname or "").replace("-pooler", "")
+
+
+_other = os.getenv("DATABASE_URL" if TARGET == "prod" else "DATABASE_URL_PROD")
+if _other and _core_host(_other) == _core_host(DATABASE_URL):
+    raise SystemExit("DATABASE_URL and DATABASE_URL_PROD point to the same database. "
+                     "Fix your .env so dev and prod are different branches.")
+
+# Safe to print: the host only, never the password, plus which target you are on.
+DB_LABEL = f"{urlparse(DATABASE_URL).hostname}  [{TARGET.upper()}]"
 
 # Excel header -> DB column. Edit the left side if your headers differ.
 COLUMN_MAP = {
@@ -96,9 +112,34 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+
+-- The email text is copied into the batch when it is reserved, so it cannot change mid-batch.
+ALTER TABLE batches ADD COLUMN IF NOT EXISTS email_subject  TEXT;
+ALTER TABLE batches ADD COLUMN IF NOT EXISTS email_body     TEXT;
+ALTER TABLE batches ADD COLUMN IF NOT EXISTS email_opt_out  TEXT;
+
+-- Retry bookkeeping and the Stop flag.
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS fail_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS last_error TEXT;
+ALTER TABLE batches  ADD COLUMN IF NOT EXISTS stop_requested BOOLEAN NOT NULL DEFAULT false;
+
+-- One row per send attempt.
+CREATE TABLE IF NOT EXISTS send_log (
+    id          BIGSERIAL PRIMARY KEY,
+    email       TEXT NOT NULL,
+    account     SMALLINT,
+    batch_date  DATE,
+    outcome     TEXT NOT NULL CHECK (outcome IN ('attempting', 'sent', 'failed')),
+    error       TEXT,
+    started_at  TIMESTAMPTZ DEFAULT now(),
+    finished_at TIMESTAMPTZ
+);
+-- A person can have only one live or successful attempt, so nobody is mailed twice.
+CREATE UNIQUE INDEX IF NOT EXISTS send_log_one_live_attempt
+    ON send_log (email) WHERE outcome IN ('attempting', 'sent');
 """
 
-TABLES = ("units", "contacts", "batches", "settings")
+TABLES = ("units", "contacts", "batches", "settings", "send_log")
 
 
 def get_conn():
