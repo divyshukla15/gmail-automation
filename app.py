@@ -2,7 +2,7 @@
 import hmac
 import html
 import os
-from datetime import date
+from datetime import date, datetime, timezone
 
 import streamlit as st
 
@@ -27,7 +27,8 @@ CSS = """
 html, body, [class*="css"], .stApp { font-family: 'Figtree', sans-serif; }
 .stApp { background: #F5F7FB; color: #1D2433; }
 #MainMenu, footer { visibility: hidden; }
-.block-container { padding-top: 2.2rem; max-width: 1200px; }
+.block-container { padding-top: 5.5rem; max-width: 1200px; }
+[data-testid="stAppDeployButton"], .stAppDeployButton { display: none; }
 h3 { font-weight: 800; letter-spacing: -0.02em; }
 
 [data-testid="stSidebar"] { background: #FFFFFF; border-right: 1px solid #E6EAF2; }
@@ -152,6 +153,17 @@ def progress_panel() -> None:
     waiting, gave_up = service.failed_counts()
     st.markdown(f"Failed, waiting for a retry: **{waiting}** · "
                 f"Gave up after {service.MAX_RETRIES} retries: **{gave_up}**")
+    run = service.last_run()
+    if run:
+        mins = int((datetime.now(timezone.utc) - run["created"]).total_seconds() // 60)
+        when = f"{mins} min ago" if mins < 120 else run["created"].astimezone().strftime("%d %b %H:%M")
+        link = f"[Open the log]({run['url']})"
+        if run["status"] != "completed":
+            st.info(f"Sending job: running (started {when}). {link}")
+        elif run["conclusion"] == "success":
+            st.success(f"Last sending job: finished OK ({when}). {link}")
+        else:
+            st.error(f"Last sending job: {run['conclusion']} ({when}). {link} to see why.")
     snap = (b["exists"], b.get("remaining"), b.get("stop"), b.get("starting"))
     if st.session_state.get("snap") not in (None, snap):
         st.session_state["snap"] = snap

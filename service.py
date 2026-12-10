@@ -4,12 +4,17 @@ The app (app.py) imports only this file: no SQL and no email code lives in the U
 """
 import json
 import os
+import threading
+import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
+from psycopg2 import InterfaceError, OperationalError, pool
+
 from batcher import PROJECTS_SQL
-from db import DB_LABEL, TARGET, connect
+from db import DATABASE_URL, DB_LABEL, TARGET
 from sender import MAX_RETRIES, ensure_settings, failure_counts, get_template, render, save_template
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -21,6 +26,56 @@ __all__ = ["DB_LABEL", "TARGET", "MAX_RETRIES", "render"]
 
 def today():
     return datetime.now(IST).date()
+
+
+# ------------------------------------------------------------ connections
+# The app asks the database many small questions on every redraw. Opening a new connection
+# for each one is slow, so open connections are kept and reused.
+_pool = None
+_lock = threading.Lock()
+_last_used = {}
+IDLE_PING_SECONDS = 20  # after this much idle time, check a connection is still alive
+
+
+def _get_pool():
+    global _pool
+    with _lock:
+        if _pool is None:
+            _pool = pool.ThreadedConnectionPool(1, 6, DATABASE_URL, connect_timeout=15)
+        return _pool
+
+
+def _checkout():
+    p = _get_pool()
+    for attempt in range(3):
+        conn = p.getconn()
+        try:
+            if time.time() - _last_used.get(id(conn), 0) > IDLE_PING_SECONDS:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                conn.rollback()
+            return p, conn
+        except (OperationalError, InterfaceError):  # the connection went stale: drop it, try another
+            p.putconn(conn, close=True)
+            _last_used.pop(id(conn), None)
+    raise RuntimeError("Could not reach the database. Try again in a moment.")
+
+
+@contextmanager
+def connect():
+    p, conn = _checkout()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        _last_used[id(conn)] = time.time()
+        p.putconn(conn, close=bool(conn.closed))
 
 
 # ------------------------------------------------------------ settings
@@ -90,7 +145,13 @@ def batch_state() -> dict:
             row = cur.fetchone()
             starting = False
             if row and row[0]:
-                starting = datetime.now(IST) - datetime.fromisoformat(row[0]) < START_WINDOW
+                asked = datetime.fromisoformat(row[0])
+                starting = datetime.now(IST) - asked < START_WINDOW
+                if starting:
+                    run = last_run()
+                    if run and run["created"] >= asked - timedelta(seconds=30) \
+                            and run["conclusion"] in ("failure", "cancelled", "timed_out"):
+                        starting = False  # the job already failed: show that instead of waiting
             return {"exists": False, "starting": starting}
         cur.execute("""
             SELECT c.account_used,
@@ -112,6 +173,28 @@ def batch_state() -> dict:
 def set_stop(value: bool) -> None:
     with connect() as conn, conn.cursor() as cur:
         cur.execute("UPDATE batches SET stop_requested = %s WHERE batch_date = %s", (value, today()))
+
+
+# ------------------------------------------------------------ the sending job's status on GitHub
+def last_run():
+    """The newest run of the send workflow as GitHub reports it, or None if it cannot be read."""
+    token = os.environ.get("GH_DISPATCH_TOKEN", "").strip()
+    repo = os.environ.get("GH_REPO", "").strip()
+    if not token or not repo:
+        return None
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/actions/workflows/send.yml/runs?per_page=1",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28"})
+    try:
+        runs = json.load(urllib.request.urlopen(req, timeout=10)).get("workflow_runs") or []
+    except Exception:
+        return None
+    if not runs:
+        return None
+    r = runs[0]
+    created = datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
+    return {"status": r["status"], "conclusion": r["conclusion"], "url": r["html_url"], "created": created}
 
 
 # ------------------------------------------------------------ starting the sending job
