@@ -1,0 +1,156 @@
+"""Everything the Streamlit app needs from the database and GitHub.
+
+The app (app.py) imports only this file: no SQL and no email code lives in the UI.
+"""
+import json
+import os
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+from batcher import PROJECTS_SQL
+from db import DB_LABEL, TARGET, connect
+from sender import MAX_RETRIES, ensure_settings, failure_counts, get_template, render, save_template
+
+IST = timezone(timedelta(hours=5, minutes=30))
+START_WINDOW = timedelta(minutes=3)  # how long the app waits for a started job to reserve the batch
+ALL_ACCOUNTS = [1, 2, 3, 4, 5]       # accounts without a working login are skipped by the job
+
+__all__ = ["DB_LABEL", "TARGET", "MAX_RETRIES", "render"]
+
+
+def today():
+    return datetime.now(IST).date()
+
+
+# ------------------------------------------------------------ settings
+def get_setting(key: str, default: str = "") -> str:
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT value FROM settings WHERE key = %s", (key,))
+        row = cur.fetchone()
+        return row[0] if row else default
+
+
+def set_setting(key: str, value: str) -> None:
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO settings (key, value) VALUES (%s, %s) "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", (key, value))
+
+
+def get_cap() -> int:
+    return int(get_setting("daily_cap", "40"))
+
+
+def set_cap(n: int) -> None:
+    set_setting("daily_cap", str(int(n)))
+
+
+def get_selected_projects() -> list:
+    return [p for p in get_setting("selected_projects").split(";") if p]
+
+
+def save_selected_projects(projects: list) -> None:
+    set_setting("selected_projects", ";".join(projects))
+
+
+# ------------------------------------------------------------ email text
+def get_email() -> dict:
+    with connect() as conn, conn.cursor() as cur:
+        ensure_settings(cur)
+        return get_template(cur)
+
+
+def save_email(subject: str, body: str, opt_out: str) -> None:
+    if batch_state()["exists"]:
+        raise RuntimeError("Today's batch has started, so the message is locked until tomorrow.")
+    with connect() as conn, conn.cursor() as cur:
+        save_template(cur, subject, body, opt_out)
+
+
+# ------------------------------------------------------------ today's batch
+def list_projects() -> list:
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute(PROJECTS_SQL, (today(),))
+        return cur.fetchall()
+
+
+def failed_counts() -> tuple:
+    with connect() as conn:
+        return failure_counts(conn)
+
+
+def batch_state() -> dict:
+    day = today()
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT picked, projects, accounts, cap, email_subject, email_body, email_opt_out, "
+                    "stop_requested FROM batches WHERE batch_date = %s", (day,))
+        b = cur.fetchone()
+        if not b:
+            cur.execute("SELECT value FROM settings WHERE key = 'send_requested_at'")
+            row = cur.fetchone()
+            starting = False
+            if row and row[0]:
+                starting = datetime.now(IST) - datetime.fromisoformat(row[0]) < START_WINDOW
+            return {"exists": False, "starting": starting}
+        cur.execute("""
+            SELECT c.account_used,
+                   COUNT(*),
+                   COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM send_log s WHERE s.email = c.email
+                                    AND s.batch_date = %s AND s.outcome = 'sent')),
+                   COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM send_log s WHERE s.email = c.email
+                                    AND s.batch_date = %s AND s.outcome = 'failed'))
+            FROM contacts AS c WHERE c.batch_date = %s AND c.account_used IS NOT NULL
+            GROUP BY c.account_used ORDER BY c.account_used""", (day, day, day))
+        per_account = cur.fetchall()
+    remaining = sum(r - s - f for _, r, s, f in per_account)
+    locked = {"email_subject": b[4], "email_body": b[5], "email_opt_out": b[6] or ""} if b[4] is not None else None
+    return {"exists": True, "picked": b[0], "projects": [p for p in b[1].split("; ") if p],
+            "accounts": [int(a) for a in b[2].split(",") if a], "cap": b[3], "stop": b[7],
+            "per_account": per_account, "remaining": remaining, "email": locked}
+
+
+def set_stop(value: bool) -> None:
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE batches SET stop_requested = %s WHERE batch_date = %s", (value, today()))
+
+
+# ------------------------------------------------------------ starting the sending job
+def _dispatch(projects: list, accounts: list, cap: int) -> None:
+    token = os.environ.get("GH_DISPATCH_TOKEN", "").strip()
+    repo = os.environ.get("GH_REPO", "").strip()
+    if not token or not repo:
+        raise RuntimeError("GH_DISPATCH_TOKEN and GH_REPO are not set.")
+    body = {"ref": os.environ.get("GH_REF", "main"),
+            "inputs": {"projects": ";".join(projects), "accounts": " ".join(map(str, accounts)),
+                       "cap": str(cap), "min_pause": "30", "max_pause": "90", "send_for_real": "true"}}
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/actions/workflows/send.yml/dispatches",
+        data=json.dumps(body).encode(), method="POST",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=20)
+    except urllib.error.HTTPError as e:  # the token is never included in this message
+        raise RuntimeError(f"GitHub refused the request (error {e.code}). Check the token and repository name.")
+    except urllib.error.URLError:
+        raise RuntimeError("Could not reach GitHub. Try again in a moment.")
+
+
+def start_batch(projects: list) -> None:
+    """The Send button. Only for the production database."""
+    if TARGET != "prod":
+        raise RuntimeError("Sending is disabled on the dev database.")
+    if batch_state()["exists"]:
+        raise RuntimeError("Today's batch already exists. Only one batch is allowed per day.")
+    if not projects:
+        raise RuntimeError("Select at least one project.")
+    _dispatch(projects, ALL_ACCOUNTS, get_cap())
+    set_setting("send_requested_at", datetime.now(IST).isoformat(timespec="seconds"))
+
+
+def resume_batch() -> None:
+    b = batch_state()
+    if not b["exists"]:
+        raise RuntimeError("There is no batch to resume.")
+    set_stop(False)
+    _dispatch(b["projects"], b["accounts"], b["cap"])
