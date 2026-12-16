@@ -43,16 +43,7 @@ jobs:
     outputs:
       accounts_json: ${{ steps.logins.outputs.working_json }}
     env:
-      GMAIL_1_ADDR: ${{ secrets.GMAIL_1_ADDR }}
-      GMAIL_1_PASS: ${{ secrets.GMAIL_1_PASS }}
-      GMAIL_2_ADDR: ${{ secrets.GMAIL_2_ADDR }}
-      GMAIL_2_PASS: ${{ secrets.GMAIL_2_PASS }}
-      GMAIL_3_ADDR: ${{ secrets.GMAIL_3_ADDR }}
-      GMAIL_3_PASS: ${{ secrets.GMAIL_3_PASS }}
-      GMAIL_4_ADDR: ${{ secrets.GMAIL_4_ADDR }}
-      GMAIL_4_PASS: ${{ secrets.GMAIL_4_PASS }}
-      GMAIL_5_ADDR: ${{ secrets.GMAIL_5_ADDR }}
-      GMAIL_5_PASS: ${{ secrets.GMAIL_5_PASS }}
+      ALL_SECRETS: ${{ toJSON(secrets) }}  # lets the job find GMAIL_<n> for any account number
       PROJECTS: ${{ inputs.projects }}
       ACCOUNTS: ${{ inputs.accounts }}
       CAP: ${{ inputs.cap }}

@@ -11,6 +11,7 @@ Run from the repo folder with the virtual environment active:
 Gmail logins come from GMAIL_<n>_ADDR and GMAIL_<n>_PASS (your .env, or GitHub secrets).
 """
 import argparse
+import json
 import os
 import random
 import smtplib
@@ -100,9 +101,21 @@ def build_message(addr: str, to: str, subject: str, body: str) -> EmailMessage:
 
 
 # ---------------------------------------------------------------- Gmail
+def _secret(name: str) -> str:
+    """A secret from its own variable, or from ALL_SECRETS (a JSON copy of every GitHub secret)."""
+    value = os.environ.get(name, "")
+    if not value and os.environ.get("ALL_SECRETS"):
+        try:
+            lookup = {k.upper(): v for k, v in json.loads(os.environ["ALL_SECRETS"]).items()}
+            value = str(lookup.get(name.upper()) or "")
+        except ValueError:
+            value = ""
+    return value
+
+
 def lookup_credentials(account: int) -> tuple:
-    addr = os.environ.get(f"GMAIL_{account}_ADDR", "").strip()
-    pw = os.environ.get(f"GMAIL_{account}_PASS", "").replace(" ", "")
+    addr = _secret(f"GMAIL_{account}_ADDR").strip()
+    pw = _secret(f"GMAIL_{account}_PASS").replace(" ", "")
     return addr, pw
 
 
@@ -256,20 +269,37 @@ def send_test(tpl: dict, rows: list, account: int, to: str, count: int) -> None:
     print(f"Done. Check the inbox (and spam) of {to}. No owner was emailed and no status changed.")
 
 
+def save_login_status(results: list) -> None:
+    """Remember the latest login check so the app can show it. Never stops the run."""
+    try:
+        with connect() as conn, conn.cursor() as cur:
+            for n, status, detail in results:
+                cur.execute("INSERT INTO account_status (account, status, detail, checked_at) "
+                            "VALUES (%s, %s, %s, now()) ON CONFLICT (account) DO UPDATE SET "
+                            "status = EXCLUDED.status, detail = EXCLUDED.detail, checked_at = now()",
+                            (n, status, detail))
+    except Exception as e:
+        print(f"Note: could not save the login status ({type(e).__name__}).")
+
+
 def check_logins(numbers: list) -> None:
     """Log in to each account (nothing is sent) and report which ones work."""
-    working = []
+    working, results = [], []
     for n in numbers:
         addr, pw = lookup_credentials(n)
         if not addr or not pw:
             print(f"Account {n}: SKIPPED (no secret set)")
+            results.append((n, "skipped", "no secret set"))
             continue
         try:
             open_smtp(addr, pw).quit()
             print(f"Account {n}: OK")
             working.append(n)
+            results.append((n, "ok", ""))
         except Exception as e:
             print(f"Account {n}: FAILED ({error_label(e)}). It will be skipped today.")
+            results.append((n, "failed", error_label(e)))
+    save_login_status(results)
     out = os.environ.get("GITHUB_OUTPUT")
     if out:
         with open(out, "a") as f:

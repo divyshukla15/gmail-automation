@@ -6,8 +6,22 @@ Run from the repo folder with the virtual environment active.
 """
 from db import DB_LABEL, connect
 
-# Only rows marked for mailing and with a real email become contacts.
-ELIGIBLE = "required_for_mail = 1 AND email IS NOT NULL AND btrim(email) <> ''"
+def valid(col: str) -> str:
+    return f"lower(btrim({col})) ~ '^[^@[:space:]]+@[^@[:space:]]+[.][^@[:space:]]+$'"
+
+
+# Only rows marked for mailing and with a real-looking email become contacts.
+VALID_EMAIL = valid("email")
+ELIGIBLE = f"required_for_mail = 1 AND email IS NOT NULL AND btrim(email) <> '' AND {VALID_EMAIL}"
+
+# Contacts that are no longer eligible (flag changed to NO, or an invalid email) and were never
+# emailed or reserved are removed. Anyone already emailed or reserved is left alone.
+STALE = f"""
+DELETE FROM contacts AS c
+WHERE c.status = 'queued' AND c.batch_date IS NULL
+  AND NOT EXISTS (SELECT 1 FROM units AS u WHERE lower(btrim(u.email)) = c.email
+                  AND u.required_for_mail = 1 AND {valid("u.email")})
+"""
 
 FILL = f"""
 WITH eligible AS (
@@ -60,22 +74,33 @@ def main() -> None:
                              "Rename those projects first, because project lists are comma-separated.")
 
         cur.execute(FILL)
+        cur.execute(STALE)
+        removed = cur.rowcount
 
         units = one("SELECT COUNT(*) FROM units")
         wanted = one("SELECT COUNT(*) FROM units WHERE required_for_mail = 1")
         no_email = one("SELECT COUNT(*) FROM units WHERE required_for_mail = 1 "
                        "AND (email IS NULL OR btrim(email) = '')")
+        invalid = one(f"SELECT COUNT(*) FROM units WHERE required_for_mail = 1 AND email IS NOT NULL "
+                      f"AND btrim(email) <> '' AND NOT ({VALID_EMAIL})")
         unique = one(f"SELECT COUNT(DISTINCT lower(btrim(email))) FROM units WHERE {ELIGIBLE}")
         contacts = one("SELECT COUNT(*) FROM contacts")
         multi = one("SELECT COUNT(*) FROM contacts WHERE unit_count > 1")
+        kept = one(f"""SELECT COUNT(*) FROM contacts AS c WHERE NOT EXISTS (SELECT 1 FROM units AS u
+                       WHERE lower(btrim(u.email)) = c.email AND u.required_for_mail = 1 AND {valid("u.email")})""")
 
     print(f"Units in database:               {units}")
     print(f"Units marked for mailing:        {wanted}")
     print(f"  of those, with no email:       {no_email}")
+    print(f"  of those, invalid email:       {invalid} (skipped)")
     print(f"Unique emails among the rest:    {unique}")
     print(f"Rows in contacts table:          {contacts}")
+    if removed:
+        print(f"Removed {removed} contact(s) that are no longer eligible and were never emailed.")
     print(f"Contacts that own several units: {multi}")
-    print("OK: contacts matches unique emails." if contacts == unique
+    if kept:
+        print(f"Kept as history: {kept} already emailed contact(s) that are no longer marked for mailing.")
+    print("OK: contacts matches unique emails." if contacts - kept == unique
           else "CHECK: contacts and unique emails differ, send me these numbers.")
 
 

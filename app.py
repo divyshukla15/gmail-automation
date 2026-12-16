@@ -217,27 +217,33 @@ def page_today() -> None:
 
     with right:
         cap = b["cap"] if b["exists"] else service.get_cap()
-        info = (f'{b["picked"]} people reserved across {len(b["accounts"])} account(s).'
-                if b["exists"] else f"Up to {cap} emails from each Gmail account that can log in.")
+        working = [r[0] for r in service.account_status() if r[1] == "ok"]
+        if b["exists"]:
+            info = f'{b["picked"]} people reserved across {len(b["accounts"])} account(s).'
+        elif working:
+            info = (f"Up to {cap} emails from each of the {len(working)} accounts that passed the last "
+                    f"login check ({cap * len(working)} in total).")
+        else:
+            info = f"Up to {cap} emails from each Gmail account that can log in."
         st.markdown(f'<div class="card"><h4>Today’s batch</h4>'
                     f'<span class="pill {state}">{labels[state]}</span>'
                     f'<p style="margin:0.9rem 0 0;color:#5A6478">{info} Only one batch is allowed each day.</p></div>',
                     unsafe_allow_html=True)
         st.write("")
         if state == "done":
-            st.button("Today’s batch is done", disabled=True, use_container_width=True)
+            st.button("Today’s batch is done", disabled=True, width="stretch")
             st.caption("The next batch opens tomorrow.")
         elif starting:
-            st.button("Starting…", disabled=True, use_container_width=True)
+            st.button("Starting…", disabled=True, width="stretch")
             st.caption("The sending job is starting. This page updates by itself.")
         elif state == "running":
-            if st.button("Stop sending", use_container_width=True):
+            if st.button("Stop sending", width="stretch"):
                 act(service.set_stop, True, ok="Stop requested. Each account stops after its current email.")
         elif state == "stopped":
-            if st.button("Resume today’s batch", type="primary", use_container_width=True, disabled=not prod):
+            if st.button("Resume today’s batch", type="primary", width="stretch", disabled=not prod):
                 act(service.resume_batch, ok="Resuming. The sending job is starting again.")
         elif not st.session_state.get("confirm"):
-            if st.button("Send today’s batch", type="primary", use_container_width=True,
+            if st.button("Send today’s batch", type="primary", width="stretch",
                          disabled=not (prod and chosen)):
                 st.session_state["confirm"] = True
                 st.rerun()
@@ -245,9 +251,9 @@ def page_today() -> None:
             st.warning(f"Send up to {cap} emails from each working Gmail account for "
                        f"**{', '.join(chosen)}**? You cannot start another batch today.")
             c1, c2 = st.columns(2)
-            if c1.button("Yes, send", type="primary", use_container_width=True):
+            if c1.button("Yes, send", type="primary", width="stretch"):
                 act(service.start_batch, chosen, ok="Started. The batch appears here in a minute or two.")
-            if c2.button("Cancel", use_container_width=True):
+            if c2.button("Cancel", width="stretch"):
                 st.session_state["confirm"] = False
                 st.rerun()
 
@@ -310,6 +316,18 @@ def page_admin() -> None:
         st.rerun()
     st.markdown("### Database")
     st.write(f"Connected to **{service.DB_LABEL}**")
+    st.markdown("### Gmail accounts")
+    rows = service.account_status()
+    shown = [r for r in rows if r[1] != "skipped"]
+    if shown:
+        st.dataframe([{"Account": n, "Login": {"ok": "Working", "failed": "Failed"}.get(s, s), "Detail": d or "",
+                       "Last checked": t.astimezone(service.IST).strftime("%d %b %H:%M")}
+                      for n, s, d, t in shown], hide_index=True, width="stretch")
+        st.caption(f"{len(rows) - len(shown)} account slots have no secret set and are skipped.")
+    else:
+        st.info("No login check has run yet. Click the button below.")
+    if st.button("Check Gmail logins now"):
+        act(service.check_logins_now, ok="Started. Refresh this page in about a minute to see the result.")
     st.markdown("### Daily cap per account")
     cap = st.number_input("Emails per account per day", 1, 100, service.get_cap())
     if st.button("Save cap", type="primary"):

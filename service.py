@@ -19,7 +19,8 @@ from sender import MAX_RETRIES, ensure_settings, failure_counts, get_template, r
 
 IST = timezone(timedelta(hours=5, minutes=30))
 START_WINDOW = timedelta(minutes=3)  # how long the app waits for a started job to reserve the batch
-ALL_ACCOUNTS = [1, 2, 3, 4, 5]       # accounts without a working login are skipped by the job
+MAX_ACCOUNTS = int(os.environ.get("MAX_ACCOUNTS", "15"))
+ALL_ACCOUNTS = list(range(1, MAX_ACCOUNTS + 1))  # accounts without a working login are skipped by the job
 
 __all__ = ["DB_LABEL", "TARGET", "MAX_RETRIES", "render"]
 
@@ -198,16 +199,14 @@ def last_run():
 
 
 # ------------------------------------------------------------ starting the sending job
-def _dispatch(projects: list, accounts: list, cap: int) -> None:
+def _dispatch_workflow(workflow: str, inputs: dict) -> None:
     token = os.environ.get("GH_DISPATCH_TOKEN", "").strip()
     repo = os.environ.get("GH_REPO", "").strip()
     if not token or not repo:
         raise RuntimeError("GH_DISPATCH_TOKEN and GH_REPO are not set.")
-    body = {"ref": os.environ.get("GH_REF", "main"),
-            "inputs": {"projects": ";".join(projects), "accounts": " ".join(map(str, accounts)),
-                       "cap": str(cap), "min_pause": "30", "max_pause": "90", "send_for_real": "true"}}
+    body = {"ref": os.environ.get("GH_REF", "main"), "inputs": inputs}
     req = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}/actions/workflows/send.yml/dispatches",
+        f"https://api.github.com/repos/{repo}/actions/workflows/{workflow}/dispatches",
         data=json.dumps(body).encode(), method="POST",
         headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                  "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json"})
@@ -217,6 +216,26 @@ def _dispatch(projects: list, accounts: list, cap: int) -> None:
         raise RuntimeError(f"GitHub refused the request (error {e.code}). Check the token and repository name.")
     except urllib.error.URLError:
         raise RuntimeError("Could not reach GitHub. Try again in a moment.")
+
+
+def _dispatch(projects: list, accounts: list, cap: int) -> None:
+    _dispatch_workflow("send.yml", {"projects": ";".join(projects), "accounts": " ".join(map(str, accounts)),
+                                    "cap": str(cap), "min_pause": "30", "max_pause": "90",
+                                    "send_for_real": "true"})
+
+
+def check_logins_now() -> None:
+    """Admin button: test every Gmail login on GitHub (sends nothing) and record the result."""
+    _dispatch_workflow("check-logins.yml", {"accounts": " ".join(map(str, ALL_ACCOUNTS))})
+
+
+def account_status() -> list:
+    try:
+        with connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT account, status, detail, checked_at FROM account_status ORDER BY account")
+            return cur.fetchall()
+    except Exception:
+        return []
 
 
 def start_batch(projects: list) -> None:

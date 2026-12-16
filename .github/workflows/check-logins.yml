@@ -1,0 +1,37 @@
+name: check-logins
+
+# Tests every Gmail login and records the result for the app's Admin page. Sends nothing.
+on:
+  workflow_dispatch:
+    inputs:
+      accounts:
+        description: "Account numbers to test, separated by spaces"
+        default: "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-logins
+  cancel-in-progress: false
+
+env:
+  DB_TARGET: prod
+  DATABASE_URL_PROD: ${{ secrets.DATABASE_URL_PROD }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ALL_SECRETS: ${{ toJSON(secrets) }}  # lets the job find GMAIL_<n> for any account number
+      ACCOUNTS: ${{ inputs.accounts }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Test the Gmail logins (sends nothing)
+        run: python sender.py --check-logins $ACCOUNTS

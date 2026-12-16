@@ -57,6 +57,10 @@ COLUMN_MAP = {
 ID_COLS = {"Unit Number": str, "Customer Ref. No.": str,
            "Phone Numbers": str, "Tower Code": str}
 
+# Only these must be in a sheet. The others are optional and are left empty when missing.
+REQUIRED_DB_COLUMNS = ["required_for_mail", "project", "unit_number", "customer_name", "email", "phone_numbers"]
+HEADER_OF = {v: k for k, v in COLUMN_MAP.items()}  # db column -> Excel heading
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS units (
     unit_number             TEXT PRIMARY KEY,
@@ -87,7 +91,7 @@ CREATE TABLE IF NOT EXISTS contacts (
     unit_count     INTEGER,
     status         TEXT NOT NULL DEFAULT 'queued'
                    CHECK (status IN ('queued', 'sent', 'failed', 'bounced', 'replied', 'unsubscribed')),
-    account_used   SMALLINT CHECK (account_used BETWEEN 1 AND 5),
+    account_used   SMALLINT CHECK (account_used BETWEEN 1 AND 50),
     batch_date     DATE,
     sent_time      TIMESTAMPTZ,
     reply_time     TIMESTAMPTZ,
@@ -118,6 +122,18 @@ ALTER TABLE batches ADD COLUMN IF NOT EXISTS email_subject  TEXT;
 ALTER TABLE batches ADD COLUMN IF NOT EXISTS email_body     TEXT;
 ALTER TABLE batches ADD COLUMN IF NOT EXISTS email_opt_out  TEXT;
 
+-- Up to 50 Gmail accounts (older databases were limited to 5).
+ALTER TABLE contacts DROP CONSTRAINT IF EXISTS contacts_account_used_check;
+ALTER TABLE contacts ADD CONSTRAINT contacts_account_used_check CHECK (account_used BETWEEN 1 AND 50);
+
+-- Result of the latest Gmail login check, so the app can show which accounts work.
+CREATE TABLE IF NOT EXISTS account_status (
+    account    SMALLINT PRIMARY KEY,
+    status     TEXT NOT NULL,
+    detail     TEXT,
+    checked_at TIMESTAMPTZ DEFAULT now()
+);
+
 -- Retry bookkeeping and the Stop flag.
 ALTER TABLE contacts ADD COLUMN IF NOT EXISTS fail_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE contacts ADD COLUMN IF NOT EXISTS last_error TEXT;
@@ -139,7 +155,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS send_log_one_live_attempt
     ON send_log (email) WHERE outcome IN ('attempting', 'sent');
 """
 
-TABLES = ("units", "contacts", "batches", "settings", "send_log")
+TABLES = ("units", "contacts", "batches", "settings", "send_log", "account_status")
 
 
 def get_conn():
@@ -169,8 +185,11 @@ def prepare(df: pd.DataFrame) -> pd.DataFrame:
     """Rename, type-convert and validate a cleaned DataFrame."""
     df = df.rename(columns=COLUMN_MAP)
     missing = [c for c in COLUMN_MAP.values() if c not in df.columns]
-    if missing:
-        raise ValueError(f"Missing columns: {missing}")
+    required_missing = [HEADER_OF[c] for c in missing if c in REQUIRED_DB_COLUMNS]
+    if required_missing:
+        raise ValueError(f"Missing required columns: {required_missing}")
+    for c in missing:  # optional columns that this sheet does not have
+        df[c] = pd.NA
 
     df = df[list(COLUMN_MAP.values())].copy()
 
@@ -198,6 +217,15 @@ def prepare(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def find_collisions(df: pd.DataFrame) -> list:
+    """Unit numbers already in the database under a DIFFERENT project (loading would overwrite them)."""
+    with connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT unit_number, project FROM units WHERE unit_number = ANY(%s)",
+                    (df["unit_number"].tolist(),))
+        existing = dict(cur.fetchall())
+    return [u for u, p in zip(df["unit_number"], df["project"]) if u in existing and existing[u] != p]
+
+
 def upsert(df: pd.DataFrame) -> int:
     """Insert new units, update existing ones. Returns total rows in the database.
 
@@ -205,7 +233,11 @@ def upsert(df: pd.DataFrame) -> int:
     numbered after the highest existing number, in the order they appear in the file.
     """
     cols = list(COLUMN_MAP.values()) + ["file_order"]
-    updates = ",".join(f"{c} = EXCLUDED.{c}" for c in COLUMN_MAP.values() if c != "unit_number")
+    # A blank value in a later sheet never erases something already stored (project and the
+    # mail flag always follow the sheet, so flipping a project from NO to YES works).
+    updates = ",".join(
+        f"{c} = EXCLUDED.{c}" if c in ("project", "required_for_mail") else f"{c} = COALESCE(EXCLUDED.{c}, units.{c})"
+        for c in COLUMN_MAP.values() if c != "unit_number")
     sql = (f"INSERT INTO units ({','.join(cols)}) VALUES %s "
            f"ON CONFLICT (unit_number) DO UPDATE SET {updates}, loaded_at = now()")
 
