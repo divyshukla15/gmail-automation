@@ -122,10 +122,48 @@ def email_html(tpl: dict) -> str:
 
 
 def flash() -> None:
+    """Show the result of the last action. The pop-up is visible wherever the page is scrolled."""
     if msg := st.session_state.pop("flash", None):
+        st.toast(msg, icon="✅")
         st.success(msg)
     if msg := st.session_state.pop("flash_err", None):
+        st.toast(msg, icon="⚠️")
         st.error(msg)
+
+
+def job_status(workflow: str, what: str) -> None:
+    run = service.last_run(workflow)
+    if not run:
+        return
+    mins = int((datetime.now(timezone.utc) - run["created"]).total_seconds() // 60)
+    when = f"{mins} min ago" if mins < 120 else run["created"].astimezone().strftime("%d %b %H:%M")
+    link = f"[Open the log]({run['url']})"
+    if run["status"] != "completed":
+        st.info(f"{what}: running (started {when}). This table updates by itself. {link}")
+    elif run["conclusion"] == "success":
+        st.success(f"{what}: finished OK ({when}). {link}")
+    else:
+        st.error(f"{what}: {run['conclusion']} ({when}). {link} to see why.")
+
+
+def accounts_panel() -> None:
+    """The Gmail accounts table. It refreshes by itself every few seconds."""
+    rows = service.account_status()
+    shown = [r for r in rows if r[1] != "skipped"]
+    if shown:
+        st.dataframe([{"Account": n, "Login": {"ok": "Working", "failed": "Failed"}.get(s, s), "Detail": d or "",
+                       "Last checked": t.astimezone(service.IST).strftime("%d %b %H:%M")}
+                      for n, s, d, t in shown], hide_index=True, width="stretch")
+        working = sum(1 for r in shown if r[1] == "ok")
+        st.caption(f"{working} working, {len(shown) - working} failed, "
+                   f"{len(rows) - len(shown)} slots have no secret set and are skipped.")
+    else:
+        st.info("No login check has run yet. Click the button below.")
+    job_status("check-logins.yml", "Login check")
+
+
+if hasattr(st, "fragment"):
+    accounts_panel = st.fragment(run_every=8)(accounts_panel)
 
 
 def act(fn, *args, ok: str) -> None:
@@ -317,17 +355,9 @@ def page_admin() -> None:
     st.markdown("### Database")
     st.write(f"Connected to **{service.DB_LABEL}**")
     st.markdown("### Gmail accounts")
-    rows = service.account_status()
-    shown = [r for r in rows if r[1] != "skipped"]
-    if shown:
-        st.dataframe([{"Account": n, "Login": {"ok": "Working", "failed": "Failed"}.get(s, s), "Detail": d or "",
-                       "Last checked": t.astimezone(service.IST).strftime("%d %b %H:%M")}
-                      for n, s, d, t in shown], hide_index=True, width="stretch")
-        st.caption(f"{len(rows) - len(shown)} account slots have no secret set and are skipped.")
-    else:
-        st.info("No login check has run yet. Click the button below.")
+    accounts_panel()
     if st.button("Check Gmail logins now"):
-        act(service.check_logins_now, ok="Started. Refresh this page in about a minute to see the result.")
+        act(service.check_logins_now, ok="Started. The table below updates by itself in about a minute.")
     st.markdown("### Daily cap per account")
     cap = st.number_input("Emails per account per day", 1, 100, service.get_cap())
     if st.button("Save cap", type="primary"):

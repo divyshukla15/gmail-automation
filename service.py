@@ -177,14 +177,14 @@ def set_stop(value: bool) -> None:
 
 
 # ------------------------------------------------------------ the sending job's status on GitHub
-def last_run():
-    """The newest run of the send workflow as GitHub reports it, or None if it cannot be read."""
+def last_run(workflow: str = "send.yml"):
+    """The newest run of a workflow as GitHub reports it, or None if it cannot be read."""
     token = os.environ.get("GH_DISPATCH_TOKEN", "").strip()
     repo = os.environ.get("GH_REPO", "").strip()
     if not token or not repo:
         return None
     req = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}/actions/workflows/send.yml/runs?per_page=1",
+        f"https://api.github.com/repos/{repo}/actions/workflows/{workflow}/runs?per_page=1",
         headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                  "X-GitHub-Api-Version": "2022-11-28"})
     try:
