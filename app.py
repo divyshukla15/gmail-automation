@@ -174,6 +174,7 @@ def act(fn, *args, ok: str) -> None:
     except Exception as e:
         st.session_state["flash_err"] = str(e)
     st.session_state["confirm"] = False
+    st.session_state["confirm_topup"] = False
     st.rerun()
 
 
@@ -286,14 +287,39 @@ def page_today() -> None:
                 st.session_state["confirm"] = True
                 st.rerun()
         else:
-            st.warning(f"Send up to {cap} emails from each working Gmail account for "
+            n_ok = sum(1 for r in service.account_status() if r[1] == "ok") or "each"
+            total = f"{cap * n_ok} emails in total" if isinstance(n_ok, int) else f"{cap} per account"
+            st.warning(f"Send up to **{cap} emails from each of {n_ok} working accounts** ({total}) for "
                        f"**{', '.join(chosen)}**? You cannot start another batch today.")
+            if isinstance(n_ok, int) and cap * n_ok < 100:
+                st.error(f"This is a SMALL batch ({cap * n_ok} emails). If you meant to send more, press "
+                         "Cancel and raise the limit in Admin first.")
             c1, c2 = st.columns(2)
             if c1.button("Yes, send", type="primary", width="stretch"):
                 act(service.start_batch, chosen, ok="Started. The batch appears here in a minute or two.")
             if c2.button("Cancel", width="stretch"):
                 st.session_state["confirm"] = False
                 st.rerun()
+
+        if b["exists"] and prod and state in ("done", "stopped"):
+            tp = service.top_up_preview()
+            if tp["possible"]:
+                st.write("")
+                st.info(f"Today's batch started with {tp['batch_cap']} per account, but the daily limit is now "
+                        f"{tp['cap']}. You can add up to {tp['extra']} more people to today's batch.")
+                if not st.session_state.get("confirm_topup"):
+                    if st.button("Add more to today’s batch", width="stretch"):
+                        st.session_state["confirm_topup"] = True
+                        st.rerun()
+                else:
+                    st.warning(f"Add up to {tp['extra']} people across {tp['accounts']} accounts, bringing each account "
+                               f"to {tp['cap']} emails today? The same email text is used.")
+                    t1, t2 = st.columns(2)
+                    if t1.button("Yes, add them", type="primary", width="stretch"):
+                        act(service.top_up_batch, ok="Added. The sending job is starting again.")
+                    if t2.button("Cancel", key="cancel_topup", width="stretch"):
+                        st.session_state["confirm_topup"] = False
+                        st.rerun()
 
     st.write("")
     st.markdown("### Progress by account")

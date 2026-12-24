@@ -93,6 +93,46 @@ def commit(conn, rows: list, projects: list, accts: list, cap: int, day: date) -
         raise SystemExit("A batch for today already exists. Only one batch is allowed per day.")
 
 
+def top_up(conn, day: date, new_cap: int) -> int:
+    """Add people to today's batch so each account reaches new_cap for the day. Returns how many.
+
+    Used when a batch was started with a limit that was too small. The one-batch-a-day rule still
+    holds: this changes the same batch, and nobody is picked twice. The caller commits.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT projects, accounts, cap FROM batches WHERE batch_date = %s FOR UPDATE", (day,))
+        row = cur.fetchone()
+        if not row:
+            raise RuntimeError("There is no batch for today.")
+        projects = [p for p in row[0].split("; ") if p]
+        accts = [int(a) for a in row[1].split(",") if a]
+        cur.execute("SELECT account_used, COUNT(*) FROM contacts WHERE batch_date = %s GROUP BY 1", (day,))
+        have = dict(cur.fetchall())
+        need = {n: new_cap - have.get(n, 0) for n in accts if new_cap - have.get(n, 0) > 0}
+        if not need:
+            raise RuntimeError("Every account already has that many emails today. Nothing to add.")
+        cur.execute(PICK_SQL, (day, projects, sum(need.values())))
+        rows = cur.fetchall()
+        if not rows:
+            raise RuntimeError("Nobody else is waiting in today's projects.")
+        assign, i = [], 0
+        for n in accts:
+            for r in rows[i:i + need.get(n, 0)]:
+                assign.append((n, r[0], day))
+            i += need.get(n, 0)
+        execute_values(cur, """
+            UPDATE contacts AS c
+            SET account_used = v.acct, batch_date = v.day, updated_at = now()
+            FROM (VALUES %s) AS v(acct, email, day)
+            WHERE c.email = v.email AND c.status IN ('queued', 'failed')""",
+                       assign, page_size=max(len(assign), 1))
+        if cur.rowcount != len(assign):
+            raise RuntimeError("Some picked contacts changed while adding. Nothing was saved.")
+        cur.execute("UPDATE batches SET cap = %s, picked = picked + %s, stop_requested = false "
+                    "WHERE batch_date = %s", (new_cap, len(assign), day))
+        return len(assign)
+
+
 def release_today(conn, day: date) -> None:
     if not todays_batch(conn, day):
         print("There is no batch for today, nothing to release.")

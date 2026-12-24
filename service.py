@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 
 from psycopg2 import InterfaceError, OperationalError, pool
 
+import batcher as _batcher
 from batcher import PROJECTS_SQL
 from db import DATABASE_URL, DB_LABEL, TARGET
 from sender import MAX_RETRIES, ensure_settings, failure_counts, get_template, render, save_template
@@ -248,6 +249,33 @@ def start_batch(projects: list) -> None:
         raise RuntimeError("Select at least one project.")
     _dispatch(projects, ALL_ACCOUNTS, get_cap())
     set_setting("send_requested_at", datetime.now(IST).isoformat(timespec="seconds"))
+
+
+def top_up_preview() -> dict:
+    """How many people could be added to today's batch if the limit were applied now."""
+    b = batch_state()
+    cap = get_cap()
+    if not b["exists"] or cap <= b["cap"]:
+        return {"possible": False, "cap": cap}
+    have = {a: r for a, r, s, f in b["per_account"]}
+    extra = sum(max(cap - have.get(n, 0), 0) for n in b["accounts"])
+    return {"possible": extra > 0, "cap": cap, "batch_cap": b["cap"], "extra": extra, "accounts": len(b["accounts"])}
+
+
+def top_up_batch() -> int:
+    """Raise today's batch to the current daily limit, then start the sending job again."""
+    if TARGET != "prod":
+        raise RuntimeError("Sending is disabled on the dev database.")
+    b = batch_state()
+    if not b["exists"]:
+        raise RuntimeError("There is no batch for today.")
+    cap = get_cap()
+    if cap <= b["cap"]:
+        raise RuntimeError(f"The daily limit ({cap}) is not higher than today's batch ({b['cap']}). Raise it in Admin first.")
+    with connect() as conn:
+        added = _batcher.top_up(conn, today(), cap)
+    _dispatch(b["projects"], b["accounts"], cap)
+    return added
 
 
 def resume_batch() -> None:
